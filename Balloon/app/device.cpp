@@ -1,5 +1,15 @@
 #include "stdafx.h"
 
+static void CloseDeviceHandleWithTrace(HANDLE device)
+{
+    TraceBalloonRemoval("CloseHandle begin: device=%p", device);
+    BOOL closed = CloseHandle(device);
+    TraceBalloonRemoval("CloseHandle returned: device=%p success=%d error=%lu",
+                        device,
+                        closed,
+                        closed ? ERROR_SUCCESS : GetLastError());
+}
+
 CDevice::CDevice()
 {
     m_pMemStat = NULL;
@@ -91,6 +101,9 @@ DWORD CDevice::Run()
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                                 NULL);
 
+    TraceBalloonRemoval("CreateFile returned: device=%p error=%lu",
+                        hDevice,
+                        hDevice == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS);
     free(DevicePath);
 
     if (hDevice == INVALID_HANDLE_VALUE)
@@ -105,7 +118,7 @@ DWORD CDevice::Run()
     {
         DWORD err = GetLastError();
         PrintMessage("Failed to register handle notification.");
-        CloseHandle(hDevice);
+        CloseDeviceHandleWithTrace(hDevice);
         return err;
     }
 
@@ -114,7 +127,7 @@ DWORD CDevice::Run()
     WriteLoop(hDevice);
 
     m_pService->UnregisterNotification(devnotify);
-    CloseHandle(hDevice);
+    CloseDeviceHandleWithTrace(hDevice);
 
     return NO_ERROR;
 }
@@ -139,11 +152,16 @@ VOID CDevice::WriteLoop(HANDLE hDevice)
         // if write result is pending.
         timeout = 1000;
 
-        if (m_pMemStat->Update())
+        TraceBalloonRemoval("WMI update begin");
+        BOOL updated = m_pMemStat->Update();
+        TraceBalloonRemoval("WMI update returned: success=%d", updated);
+        if (updated)
         {
             writerc = WriteFile(hDevice, m_pMemStat->GetBuffer(), (DWORD)m_pMemStat->GetSize(), NULL, &ovlp);
-            if (!writerc && (GetLastError() == ERROR_IO_PENDING))
+            DWORD writeError = writerc ? ERROR_SUCCESS : GetLastError();
+            if (writeError == ERROR_IO_PENDING)
             {
+                TraceBalloonRemoval("WriteFile pending: device=%p", hDevice);
                 timeout = INFINITE;
             }
         }
@@ -152,6 +170,9 @@ VOID CDevice::WriteLoop(HANDLE hDevice)
 
         if (waitrc == WAIT_OBJECT_0)
         {
+            TraceBalloonRemoval("WriteLoop stop: device=%p writePending=%d",
+                                hDevice,
+                                timeout == INFINITE && !HasOverlappedIoCompleted(&ovlp));
             break;
         }
         else if (waitrc == WAIT_OBJECT_0 + 1)
@@ -193,12 +214,21 @@ BOOL CDevice::Start()
 
 VOID CDevice::Stop()
 {
+    TraceBalloonRemoval("CDevice::Stop: worker=%p", m_hThread);
     if (m_hThread)
     {
         SetEvent(m_evtTerminate);
-        if (WaitForSingleObject(m_hThread, 1000) == WAIT_TIMEOUT)
+        DWORD waitResult = WaitForSingleObject(m_hThread, 1000);
+        TraceBalloonRemoval("Worker stop wait returned: result=0x%lx error=%lu",
+                            waitResult,
+                            waitResult == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS);
+        if (waitResult == WAIT_TIMEOUT)
         {
-            TerminateThread(m_hThread, 0);
+            TraceBalloonRemoval("TerminateThread begin: worker=%p", m_hThread);
+            BOOL terminated = TerminateThread(m_hThread, 0);
+            TraceBalloonRemoval("TerminateThread returned: success=%d error=%lu",
+                                terminated,
+                                terminated ? ERROR_SUCCESS : GetLastError());
         }
         CloseHandle(m_hThread);
         m_hThread = NULL;

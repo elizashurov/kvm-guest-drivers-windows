@@ -1,5 +1,7 @@
 #include "stdafx.h"
 
+#include <stdarg.h>
+
 extern LPWSTR ServiceName;
 extern LPWSTR DisplayName;
 
@@ -46,6 +48,29 @@ void PrintMessage(char *s)
         fclose(pLog);
     }
 #endif
+}
+
+// Temporary diagnostics for upgrade testing in Release builds.
+void TraceBalloonRemoval(const char *format, ...)
+{
+    DWORD lastError = GetLastError();
+    char message[256];
+    char line[384];
+    va_list arguments;
+
+    va_start(arguments, format);
+    StringCchVPrintfA(message, ARRAYSIZE(message), format, arguments);
+    va_end(arguments);
+
+    StringCchPrintfA(line,
+                     ARRAYSIZE(line),
+                     "[BalloonService] pid=%lu tid=%lu tick=%llu %s\n",
+                     GetCurrentProcessId(),
+                     GetCurrentThreadId(),
+                     GetTickCount64(),
+                     message);
+    OutputDebugStringA(line);
+    SetLastError(lastError);
 }
 
 void ShowUsage()

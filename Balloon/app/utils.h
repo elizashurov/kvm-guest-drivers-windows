@@ -15,5 +15,6 @@ BOOL ServiceControl(int ctrl);
 void ShowUsage();
 __declspec(noreturn) void ErrorHandler(char *s, int err);
 void PrintMessage(char *s);
+void TraceBalloonRemoval(const char *format, ...);
 
 #endif

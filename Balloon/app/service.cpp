@@ -127,6 +127,7 @@ void CService::ServiceCtrlHandler(DWORD controlCode)
     {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
+            TraceBalloonRemoval("SCM stop or shutdown: control=%lu", controlCode);
             m_Status = SERVICE_STOP_PENDING;
             SendStatusToSCM(m_Status, NO_ERROR, 0, 1, 5000);
             StopService();
@@ -172,6 +173,7 @@ void CService::ServiceMain(DWORD argc, LPTSTR *argv)
 {
     BOOL res;
 
+    TraceBalloonRemoval("ServiceMain entered");
     if (!m_StatusHandle)
     {
         terminate(GetLastError());
@@ -271,22 +273,27 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
 {
     CService *pThis = reinterpret_cast<CService *>(Context);
     DWORD event = 0;
+    const char *actionName = "unhandled";
 
     switch (Action)
     {
         case CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL:
+            actionName = "interface-arrival";
             event = DBT_DEVICEARRIVAL;
             break;
 
         case CM_NOTIFY_ACTION_DEVICEQUERYREMOVE:
+            actionName = "query-remove";
             event = DBT_DEVICEQUERYREMOVE;
             break;
 
         case CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED:
+            actionName = "query-remove-failed";
             event = DBT_DEVICEQUERYREMOVEFAILED;
             break;
 
         case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
+            actionName = "remove-complete";
             event = DBT_DEVICEREMOVECOMPLETE;
             break;
 
@@ -294,11 +301,16 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
             break;
     }
 
+    TraceBalloonRemoval("PnP callback begin: %s action=%u notification=%p",
+                        actionName,
+                        static_cast<unsigned int>(Action),
+                        static_cast<void *>(Notify));
     if (event > 0)
     {
         pThis->ServiceHandleDeviceChange(event);
     }
 
+    TraceBalloonRemoval("PnP callback returning: %s notification=%p", actionName, static_cast<void *>(Notify));
     return ERROR_SUCCESS;
 }
 
@@ -346,6 +358,10 @@ HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle)
 
     cr = CM_Register_Notification(&filter, this, CService::DeviceNotificationCallback, &handle);
 
+    TraceBalloonRemoval("Device handle notification registration: device=%p notification=%p result=0x%lx",
+                        DeviceHandle,
+                        static_cast<void *>(handle),
+                        cr);
     if (cr != CR_SUCCESS)
     {
         SetLastError(CM_MapCrToWin32Err(cr, ERROR_NOT_SUPPORTED));
