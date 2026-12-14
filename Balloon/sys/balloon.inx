@@ -71,7 +71,7 @@ HKR,Interrupt Management\MessageSignaledInterruptProperties,MessageNumberLimit,0
 ;-------------- Service installation
 [BALLOON_Device.NT.Services]
 AddService = BALLOON,%SPSVCINST_ASSOCSERVICE%, BALLOON_Service_Inst, BALLOON_Logging_Inst
-;INX_BALLOON_SERVICE AddService = BalloonService, 0x00000800, BalloonService_Inst
+;INX_BALLOON_SERVICE AddService = BalloonService, 0x00000000, BalloonService_Inst
 
 ; -------------- BALLOON driver install sections
 [BALLOON_Service_Inst]
