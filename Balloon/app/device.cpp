@@ -112,6 +112,20 @@ DWORD CDevice::Run()
         return GetLastError();
     }
 
+    // Temporary test gate for query-remove before handle notification registration.
+    DWORD lastError = GetLastError();
+    HANDLE testGate = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\VirtIOBalloonPauseBeforeNotifyTest");
+    if (testGate)
+    {
+        TraceBalloonRemoval("Test gate waiting before registration: device=%p", hDevice);
+        DWORD waitResult = WaitForSingleObject(testGate, 60000);
+        TraceBalloonRemoval("Test gate wait returned: result=0x%lx error=%lu",
+                            waitResult,
+                            waitResult == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS);
+        CloseHandle(testGate);
+    }
+    SetLastError(lastError);
+
     HCMNOTIFICATION devnotify = m_pService->RegisterDeviceHandleNotification(hDevice);
 
     if (!devnotify)
