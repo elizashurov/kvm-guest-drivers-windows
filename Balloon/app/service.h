@@ -18,7 +18,7 @@ class CService
     SERVICE_STATUS_HANDLE m_StatusHandle;
 
     HCMNOTIFICATION RegisterDeviceInterfaceNotification();
-    HCMNOTIFICATION RegisterDeviceHandleNotification(HANDLE DeviceHandle);
+    HCMNOTIFICATION RegisterDeviceHandleNotification(HANDLE DeviceHandle, PLARGE_INTEGER RegisteredAt = NULL);
     BOOL UnregisterNotification(HCMNOTIFICATION Handle);
 
     static DWORD WINAPI DeviceNotificationCallback(HCMNOTIFICATION Notify,

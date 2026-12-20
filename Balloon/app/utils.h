@@ -16,5 +16,7 @@ void ShowUsage();
 __declspec(noreturn) void ErrorHandler(char *s, int err);
 void PrintMessage(char *s);
 void TraceBalloonRemoval(const char *format, ...);
+void TraceBalloonModuleIdentity();
+ULONGLONG ElapsedMicroseconds(const LARGE_INTEGER &From, const LARGE_INTEGER &To);
 
 #endif

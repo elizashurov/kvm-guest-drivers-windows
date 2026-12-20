@@ -174,6 +174,7 @@ void CService::ServiceMain(DWORD argc, LPTSTR *argv)
     BOOL res;
 
     TraceBalloonRemoval("ServiceMain entered");
+    TraceBalloonModuleIdentity();
     if (!m_StatusHandle)
     {
         terminate(GetLastError());
@@ -344,7 +345,7 @@ HCMNOTIFICATION CService::RegisterDeviceInterfaceNotification()
     return handle;
 }
 
-HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle)
+HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle, PLARGE_INTEGER RegisteredAt)
 {
     HCMNOTIFICATION handle = NULL;
 
@@ -357,6 +358,14 @@ HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle)
     filter.u.DeviceHandle.hTarget = DeviceHandle;
 
     cr = CM_Register_Notification(&filter, this, CService::DeviceNotificationCallback, &handle);
+
+    // Stamped before tracing: this call is where Window B closes, and
+    // OutputDebugString takes a global lock that would be measured as part
+    // of the window if the stamp were taken by the caller instead.
+    if (RegisteredAt != NULL)
+    {
+        QueryPerformanceCounter(RegisteredAt);
+    }
 
     TraceBalloonRemoval("Device handle notification registration: device=%p notification=%p result=0x%lx",
                         DeviceHandle,

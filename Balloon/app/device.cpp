@@ -86,12 +86,18 @@ VOID CDevice::Fini()
 
 DWORD CDevice::Run()
 {
+    LARGE_INTEGER openedAt = {};
+    LARGE_INTEGER registeredAt = {};
+
     PWCHAR DevicePath = GetDevicePath((LPGUID)&GUID_DEVINTERFACE_BALLOON);
     if (DevicePath == NULL)
     {
+        TraceBalloonRemoval("GetDevicePath returned no path");
         PrintMessage("File not found.");
         return ERROR_FILE_NOT_FOUND;
     }
+
+    TraceBalloonRemoval("Opening device interface: %ls", DevicePath);
 
     HANDLE hDevice = CreateFile(DevicePath,
                                 GENERIC_WRITE,
@@ -101,25 +107,35 @@ DWORD CDevice::Run()
                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                                 NULL);
 
-    TraceBalloonRemoval("CreateFile returned: device=%p error=%lu",
-                        hDevice,
-                        hDevice == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS);
+    // Window B opens here and closes when registration returns. Nothing
+    // between this stamp and that one may trace, or the trace itself is
+    // measured as part of the window.
+    QueryPerformanceCounter(&openedAt);
+    DWORD openError = (hDevice == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+
     free(DevicePath);
 
     if (hDevice == INVALID_HANDLE_VALUE)
     {
+        TraceBalloonRemoval("CreateFile failed: error=%lu", openError);
         PrintMessage("Failed to create file.");
-        return GetLastError();
+        return openError;
     }
 
-    HCMNOTIFICATION devnotify = m_pService->RegisterDeviceHandleNotification(hDevice);
+    HCMNOTIFICATION devnotify = m_pService->RegisterDeviceHandleNotification(hDevice, &registeredAt);
+    DWORD registerError = (devnotify == NULL) ? GetLastError() : ERROR_SUCCESS;
+
+    TraceBalloonRemoval("Window B closed: device=%p registered=%d error=%lu width_us=%llu",
+                        hDevice,
+                        devnotify != NULL,
+                        registerError,
+                        ElapsedMicroseconds(openedAt, registeredAt));
 
     if (!devnotify)
     {
-        DWORD err = GetLastError();
         PrintMessage("Failed to register handle notification.");
         CloseDeviceHandleWithTrace(hDevice);
-        return err;
+        return registerError;
     }
 
     SetEvent(m_evtInitialized);
@@ -282,6 +298,26 @@ PTCHAR CDevice::GetDevicePath(IN LPGUID InterfaceGuid)
                                           CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
 
     } while (cr == CR_BUFFER_SMALL);
+
+    if (cr != CR_SUCCESS)
+    {
+        TraceBalloonRemoval("CM_Get_Device_Interface_List failed: cr=0x%lx", cr);
+    }
+    else if (DeviceInterfaceList != NULL)
+    {
+        // An empty list still yields a non-NULL empty path, so count what is
+        // actually present: during an upgrade this shows whether the old and
+        // new interfaces coexist, and which one is opened first.
+        ULONG present = 0;
+
+        for (PCWSTR entry = DeviceInterfaceList; *entry != L'\0'; entry += wcslen(entry) + 1)
+        {
+            TraceBalloonRemoval("Present device interface %lu: %ls", present, entry);
+            present++;
+        }
+
+        TraceBalloonRemoval("Present device interfaces: count=%lu", present);
+    }
 
     if (cr == CR_SUCCESS)
     {

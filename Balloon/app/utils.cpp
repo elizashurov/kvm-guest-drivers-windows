@@ -73,6 +73,48 @@ void TraceBalloonRemoval(const char *format, ...)
     SetLastError(lastError);
 }
 
+// Window B is expected to be microseconds wide, which GetTickCount64 cannot
+// resolve, so the removal traces use the performance counter for that span.
+ULONGLONG ElapsedMicroseconds(const LARGE_INTEGER &From, const LARGE_INTEGER &To)
+{
+    LARGE_INTEGER frequency;
+    LONGLONG delta;
+
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart == 0)
+    {
+        return 0;
+    }
+
+    delta = To.QuadPart - From.QuadPart;
+    if (delta < 0)
+    {
+        delta = 0;
+    }
+
+    return (ULONGLONG)((delta * 1000000LL) / frequency.QuadPart);
+}
+
+// Identifies which installed copy of blnsvr.exe is running: the MSI copy under
+// Program Files, or the INF copy under System32 or the driver store.
+void TraceBalloonModuleIdentity()
+{
+    DWORD lastError = GetLastError();
+    WCHAR modulePath[MAX_PATH];
+    DWORD length = GetModuleFileNameW(NULL, modulePath, ARRAYSIZE(modulePath));
+
+    if (length == 0 || length >= ARRAYSIZE(modulePath))
+    {
+        TraceBalloonRemoval("Module image unavailable: error=%lu", GetLastError());
+    }
+    else
+    {
+        TraceBalloonRemoval("Module image: %ls", modulePath);
+    }
+
+    TraceBalloonRemoval("Module build: " __DATE__ " " __TIME__);
+    SetLastError(lastError);
+}
+
 void ShowUsage()
 {
     printf("\n");
