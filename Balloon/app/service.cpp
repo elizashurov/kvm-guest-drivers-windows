@@ -318,8 +318,12 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
 VOID WINAPI UnregisterNotificationWork(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_WORK Work)
 {
     HCMNOTIFICATION Handle = static_cast<HCMNOTIFICATION>(Context);
+    CONFIGRET cr;
 
-    CM_Unregister_Notification(Handle);
+    cr = CM_Unregister_Notification(Handle);
+    TraceBalloonRemoval("Unregister notification completed: notification=%p result=0x%lx",
+                        static_cast<void *>(Handle),
+                        cr);
     CloseThreadpoolWork(Work);
 }
 
@@ -337,6 +341,9 @@ HCMNOTIFICATION CService::RegisterDeviceInterfaceNotification()
 
     cr = CM_Register_Notification(&filter, this, CService::DeviceNotificationCallback, &handle);
 
+    TraceBalloonRemoval("Device interface notification registration: notification=%p result=0x%lx",
+                        static_cast<void *>(handle),
+                        cr);
     if (cr != CR_SUCCESS)
     {
         SetLastError(CM_MapCrToWin32Err(cr, ERROR_NOT_SUPPORTED));
@@ -393,6 +400,11 @@ BOOL CService::UnregisterNotification(HCMNOTIFICATION Handle)
             SubmitThreadpoolWork(work);
         }
 
+        // A registration leaked by TerminateThread is never submitted here,
+        // so a missing line for a given notification is the signal.
+        TraceBalloonRemoval("Unregister notification submitted: notification=%p work=%p",
+                            static_cast<void *>(Handle),
+                            static_cast<void *>(work));
         ret = TRUE;
     }
 

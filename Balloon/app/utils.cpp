@@ -50,26 +50,88 @@ void PrintMessage(char *s)
 #endif
 }
 
+// blnsvr runs in session 0, where OutputDebugString is only visible to an
+// elevated global capture. Every line is therefore also appended to a log
+// file, which is the sink the upgrade experiments actually rely on.
+static INIT_ONCE g_TraceInitOnce = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_TraceLock;
+static HANDLE g_TraceFile = INVALID_HANDLE_VALUE;
+
+static BOOL CALLBACK TraceOpenLog(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
+{
+    char path[MAX_PATH];
+    UINT length;
+
+    UNREFERENCED_PARAMETER(InitOnce);
+    UNREFERENCED_PARAMETER(Parameter);
+    UNREFERENCED_PARAMETER(Context);
+
+    InitializeCriticalSection(&g_TraceLock);
+
+    length = GetSystemWindowsDirectoryA(path, ARRAYSIZE(path));
+    if (length == 0 || length >= ARRAYSIZE(path))
+    {
+        return TRUE;
+    }
+
+    if (FAILED(StringCchCatA(path, ARRAYSIZE(path), "\\Temp\\blnsvr-trace.log")))
+    {
+        return TRUE;
+    }
+
+    // Append so that consecutive service starts land in one ordered file, and
+    // write through because the upgrade under test ends in a reboot.
+    g_TraceFile = CreateFileA(path,
+                              FILE_APPEND_DATA,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL,
+                              OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+                              NULL);
+
+    return TRUE;
+}
+
 // Temporary diagnostics for upgrade testing in Release builds.
 void TraceBalloonRemoval(const char *format, ...)
 {
     DWORD lastError = GetLastError();
     char message[256];
-    char line[384];
+    char line[448];
+    SYSTEMTIME now;
     va_list arguments;
 
     va_start(arguments, format);
     StringCchVPrintfA(message, ARRAYSIZE(message), format, arguments);
     va_end(arguments);
 
+    // Local wall clock so lines correlate directly with setupapi.dev.log and
+    // with external handle sampling.
+    GetLocalTime(&now);
+
     StringCchPrintfA(line,
                      ARRAYSIZE(line),
-                     "[BalloonService] pid=%lu tid=%lu tick=%llu %s\n",
+                     "[BalloonService] %02u:%02u:%02u.%03u pid=%lu tid=%lu tick=%llu %s\n",
+                     now.wHour,
+                     now.wMinute,
+                     now.wSecond,
+                     now.wMilliseconds,
                      GetCurrentProcessId(),
                      GetCurrentThreadId(),
                      GetTickCount64(),
                      message);
     OutputDebugStringA(line);
+
+    InitOnceExecuteOnce(&g_TraceInitOnce, TraceOpenLog, NULL, NULL);
+    if (g_TraceFile != INVALID_HANDLE_VALUE)
+    {
+        DWORD cbWritten = 0;
+
+        EnterCriticalSection(&g_TraceLock);
+        WriteFile(g_TraceFile, line, (DWORD)strlen(line), &cbWritten, NULL);
+        LeaveCriticalSection(&g_TraceLock);
+    }
+
     SetLastError(lastError);
 }
 

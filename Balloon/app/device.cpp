@@ -168,9 +168,18 @@ VOID CDevice::WriteLoop(HANDLE hDevice)
         // if write result is pending.
         timeout = 1000;
 
+        // Update() is the only unbounded, non-interruptible wait in the
+        // worker, so its duration decides whether Stop() can meet its 1s
+        // budget or falls through to TerminateThread.
+        LARGE_INTEGER updateBegin, updateEnd;
+
         TraceBalloonRemoval("WMI update begin");
+        QueryPerformanceCounter(&updateBegin);
         BOOL updated = m_pMemStat->Update();
-        TraceBalloonRemoval("WMI update returned: success=%d", updated);
+        QueryPerformanceCounter(&updateEnd);
+        TraceBalloonRemoval("WMI update returned: success=%d elapsed_us=%llu",
+                            updated,
+                            ElapsedMicroseconds(updateBegin, updateEnd));
         if (updated)
         {
             writerc = WriteFile(hDevice, m_pMemStat->GetBuffer(), (DWORD)m_pMemStat->GetSize(), NULL, &ovlp);
@@ -205,22 +214,34 @@ BOOL CDevice::Start()
 {
     DWORD tid, waitrc;
 
+    TraceBalloonRemoval("CDevice::Start: worker=%p", m_hThread);
+
     if (!m_hThread)
     {
         m_hThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)DeviceThread, (LPVOID)this, 0, &tid);
         if (!m_hThread)
         {
+            TraceBalloonRemoval("CreateThread failed: error=%lu", GetLastError());
             return FALSE;
         }
 
+        TraceBalloonRemoval("Worker thread created: worker=%p workerTid=%lu", m_hThread, tid);
+
         HANDLE waitfor[] = {m_evtInitialized, m_hThread};
         waitrc = WaitForMultipleObjects(sizeof(waitfor) / sizeof(waitfor[0]), waitfor, FALSE, INFINITE);
+        TraceBalloonRemoval("Worker init wait returned: result=0x%lx worker=%p", waitrc, m_hThread);
         if (waitrc != WAIT_OBJECT_0)
         {
             // the thread failed to initialize
             CloseHandle(m_hThread);
             m_hThread = NULL;
         }
+    }
+    else
+    {
+        // No thread is created here, so a previous worker handle is retained
+        // even if that worker has already exited.
+        TraceBalloonRemoval("CDevice::Start: worker handle already present, no thread created");
     }
 
     // keep the original behavior of reporting success
@@ -230,7 +251,9 @@ BOOL CDevice::Start()
 
 VOID CDevice::Stop()
 {
-    TraceBalloonRemoval("CDevice::Stop: worker=%p", m_hThread);
+    TraceBalloonRemoval("CDevice::Stop: worker=%p workerTid=%lu",
+                        m_hThread,
+                        m_hThread ? GetThreadId(m_hThread) : 0);
     if (m_hThread)
     {
         SetEvent(m_evtTerminate);
@@ -248,13 +271,22 @@ VOID CDevice::Stop()
         }
         CloseHandle(m_hThread);
         m_hThread = NULL;
+        TraceBalloonRemoval("CDevice::Stop: worker handle closed and cleared");
     }
 }
 
 DWORD WINAPI CDevice::DeviceThread(LPDWORD lParam)
 {
     CDevice *pDev = reinterpret_cast<CDevice *>(lParam);
-    return pDev->Run();
+    DWORD result;
+
+    // A worker killed by TerminateThread produces an entry line with no
+    // matching exit line, which is the signature being looked for.
+    TraceBalloonRemoval("Worker thread entry");
+    result = pDev->Run();
+    TraceBalloonRemoval("Worker thread exit: result=%lu", result);
+
+    return result;
 }
 
 PTCHAR CDevice::GetDevicePath(IN LPGUID InterfaceGuid)
