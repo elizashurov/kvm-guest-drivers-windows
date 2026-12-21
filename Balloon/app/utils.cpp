@@ -51,45 +51,61 @@ void PrintMessage(char *s)
 }
 
 // blnsvr runs in session 0, where OutputDebugString is only visible to an
-// elevated global capture. Every line is therefore also appended to a log
-// file, which is the sink the upgrade experiments actually rely on.
-static INIT_ONCE g_TraceInitOnce = INIT_ONCE_STATIC_INIT;
-static CRITICAL_SECTION g_TraceLock;
-static HANDLE g_TraceFile = INVALID_HANDLE_VALUE;
+// elevated global capture, so traces go to a log file instead.
+//
+// Nothing on the trace path blocks. The worker under investigation is killed
+// by TerminateThread at an arbitrary point, and TerminateThread releases no
+// locks: a critical section held at that moment would never be released and
+// every later trace, including those from the PnP callback, would deadlock.
+// A handle opened for FILE_APPEND_DATA appends atomically, so writers need no
+// lock, and the handle is published with an interlocked exchange rather than
+// an init-once, which has the same hazard inside its callback.
+static HANDLE g_TraceFile = NULL;
 
-static BOOL CALLBACK TraceOpenLog(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context)
+static HANDLE TraceLogFile()
 {
+    HANDLE file = (HANDLE)InterlockedCompareExchangePointer((volatile PVOID *)&g_TraceFile, NULL, NULL);
+    HANDLE published;
     char path[MAX_PATH];
     UINT length;
 
-    UNREFERENCED_PARAMETER(InitOnce);
-    UNREFERENCED_PARAMETER(Parameter);
-    UNREFERENCED_PARAMETER(Context);
+    if (file != NULL)
+    {
+        return file;
+    }
 
-    InitializeCriticalSection(&g_TraceLock);
+    file = INVALID_HANDLE_VALUE;
 
     length = GetSystemWindowsDirectoryA(path, ARRAYSIZE(path));
-    if (length == 0 || length >= ARRAYSIZE(path))
+    if (length != 0 && length < ARRAYSIZE(path) &&
+        SUCCEEDED(StringCchCatA(path, ARRAYSIZE(path), "\\Temp\\blnsvr-trace.log")))
     {
-        return TRUE;
+        // Appended, not truncated, so consecutive service starts land in one
+        // ordered file. Deliberately not write-through: flushing every line
+        // would add milliseconds to the PnP callback and to the worker loop,
+        // which is the timing under investigation. Copy the log before
+        // accepting the reboot prompt.
+        file = CreateFileA(path,
+                           FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL,
+                           OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL,
+                           NULL);
     }
 
-    if (FAILED(StringCchCatA(path, ARRAYSIZE(path), "\\Temp\\blnsvr-trace.log")))
+    // A failed open is published too, so the open is not retried per line.
+    published = (HANDLE)InterlockedCompareExchangePointer((volatile PVOID *)&g_TraceFile, file, NULL);
+    if (published != NULL)
     {
-        return TRUE;
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(file);
+        }
+        return published;
     }
 
-    // Append so that consecutive service starts land in one ordered file, and
-    // write through because the upgrade under test ends in a reboot.
-    g_TraceFile = CreateFileA(path,
-                              FILE_APPEND_DATA,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                              NULL,
-                              OPEN_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-                              NULL);
-
-    return TRUE;
+    return file;
 }
 
 // Temporary diagnostics for upgrade testing in Release builds.
@@ -100,6 +116,7 @@ void TraceBalloonRemoval(const char *format, ...)
     char line[448];
     SYSTEMTIME now;
     va_list arguments;
+    HANDLE file;
 
     va_start(arguments, format);
     StringCchVPrintfA(message, ARRAYSIZE(message), format, arguments);
@@ -120,16 +137,16 @@ void TraceBalloonRemoval(const char *format, ...)
                      GetCurrentThreadId(),
                      GetTickCount64(),
                      message);
-    OutputDebugStringA(line);
 
-    InitOnceExecuteOnce(&g_TraceInitOnce, TraceOpenLog, NULL, NULL);
-    if (g_TraceFile != INVALID_HANDLE_VALUE)
+    // OutputDebugString is not used: with a capture tool attached it waits on
+    // a system wide mutex and on that tool to consume each message, which is
+    // the slowest step on this path and sits inside the PnP callback.
+    file = TraceLogFile();
+    if (file != INVALID_HANDLE_VALUE)
     {
         DWORD cbWritten = 0;
 
-        EnterCriticalSection(&g_TraceLock);
-        WriteFile(g_TraceFile, line, (DWORD)strlen(line), &cbWritten, NULL);
-        LeaveCriticalSection(&g_TraceLock);
+        WriteFile(file, line, (DWORD)strlen(line), &cbWritten, NULL);
     }
 
     SetLastError(lastError);

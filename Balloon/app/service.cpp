@@ -366,9 +366,9 @@ HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle, 
 
     cr = CM_Register_Notification(&filter, this, CService::DeviceNotificationCallback, &handle);
 
-    // Stamped before tracing: this call is where Window B closes, and
-    // OutputDebugString takes a global lock that would be measured as part
-    // of the window if the stamp were taken by the caller instead.
+    // Stamped before tracing: this call is where Window B closes, and the
+    // trace below writes to the log file, which would be measured as part of
+    // the window if the stamp were taken by the caller instead.
     if (RegisteredAt != NULL)
     {
         QueryPerformanceCounter(RegisteredAt);
