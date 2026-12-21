@@ -23,13 +23,11 @@ class CDevice
     // waits, so it is safe to call from a PnP notification callback.
     BOOL Start();
 
-    // Releases the device so that a query-remove can be granted. Signal and
-    // close only, never waits for the worker, because the callback must
-    // return with the handle closed for the removal to succeed.
-    VOID Stop();
+    // Cancels I/O and closes the handle before the callback returns.
+    VOID Stop(BOOL queryRemove);
+    VOID QueryRemoveFailed();
 
-    // Asks the worker to exit. Signal only, so the service control handler
-    // does not block. The join happens in Fini(), on the ServiceMain thread.
+    // Asks the worker to exit and releases the device. Fini() joins the worker.
     VOID Shutdown();
 
   protected:
@@ -52,25 +50,20 @@ class CDevice
     // join and no per-session thread state to race over.
     HANDLE m_hThread;
 
-    // m_hDevice is the only state m_DeviceLock protects. Nothing slow may run
-    // while it is held: a removal callback takes it exclusively and must not
-    // be delayed behind the worker.
+    // Serializes device handle use with cancellation and close. WMI and
+    // completion waits run outside this lock.
     SRWLOCK m_DeviceLock;
     HANDLE m_hDevice;
 
-    // Heap allocated rather than kept on the worker stack or inline in
-    // CDevice. A removal callback can close the handle at any time and the
-    // kernel completes the cancelled write afterwards, so if a write is ever
-    // left unresolved this structure, the event the kernel signals, and the
-    // statistics buffer it reads from are all leaked on purpose instead of
-    // being freed underneath an outstanding request.
+    // Owned by the worker. If it exits with I/O outstanding, the service
+    // retains the OVERLAPPED, event and statistics buffer until process exit.
     OVERLAPPED *m_pOverlapped;
     HANDLE m_evtWrite;
     BOOL m_WritePending;
-    BOOL m_IoUnresolved;
 
     HANDLE m_evtDeviceAvailable;
     HANDLE m_evtSessionEnd;
+    HANDLE m_evtQueryRemoveResolved;
     HANDLE m_evtShutdown;
 };
 

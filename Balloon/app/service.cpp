@@ -101,9 +101,7 @@ void CService::StopService()
     EnterCriticalSection(&m_StateLock);
     if (m_bRunningService && m_pDev)
     {
-        // Signal only. This runs on the service control handler thread, which
-        // must return promptly; the worker is joined later by terminate() on
-        // the ServiceMain thread.
+        // The worker is joined later by terminate() on the ServiceMain thread.
         m_pDev->Shutdown();
         m_bRunningService = FALSE;
         m_Status = SERVICE_STOPPED;
@@ -178,9 +176,7 @@ void CService::ServiceCtrlHandler(DWORD controlCode)
 DWORD CService::ServiceHandleDeviceChange(DWORD evtype)
 {
     // Serialized because the interface and handle registrations deliver on
-    // different thread pool threads. Safe to hold: neither Start() nor Stop()
-    // waits for the worker, so this is only ever held for a close and a
-    // couple of SetEvent calls.
+    // different thread pool threads. The device methods do not wait for the worker.
     EnterCriticalSection(&m_StateLock);
 
     if (m_pDev != NULL)
@@ -188,14 +184,20 @@ DWORD CService::ServiceHandleDeviceChange(DWORD evtype)
         switch (evtype)
         {
             case DBT_DEVICEARRIVAL:
-            case DBT_DEVICEQUERYREMOVEFAILED:
                 m_pDev->Start();
                 break;
 
+            case DBT_DEVICEQUERYREMOVEFAILED:
+                m_pDev->QueryRemoveFailed();
+                break;
+
             case DBT_DEVICEQUERYREMOVE:
+                m_pDev->Stop(TRUE);
+                break;
+
             case DBT_DEVICEREMOVEPENDING:
             case DBT_DEVICEREMOVECOMPLETE:
-                m_pDev->Stop();
+                m_pDev->Stop(FALSE);
                 break;
 
             default:
