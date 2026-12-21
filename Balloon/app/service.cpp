@@ -8,6 +8,8 @@ CService::CService()
     m_StatusHandle = NULL;
     m_pDev = NULL;
     m_Status = SERVICE_STOPPED;
+
+    InitializeCriticalSection(&m_StateLock);
 }
 
 CService::~CService()
@@ -17,6 +19,8 @@ CService::~CService()
     m_StatusHandle = NULL;
     m_pDev = NULL;
     m_Status = SERVICE_STOPPED;
+
+    DeleteCriticalSection(&m_StateLock);
 }
 
 DWORD __stdcall CService::HandlerExThunk(CService *service, DWORD ctlcode, DWORD evtype, PVOID evdata)
@@ -94,18 +98,39 @@ BOOL CService::SendStatusToSCM(DWORD dwCurrentState,
 
 void CService::StopService()
 {
+    EnterCriticalSection(&m_StateLock);
     if (m_bRunningService && m_pDev)
     {
-        m_pDev->Stop();
+        // Signal only. This runs on the service control handler thread, which
+        // must return promptly; the worker is joined later by terminate() on
+        // the ServiceMain thread.
+        m_pDev->Shutdown();
         m_bRunningService = FALSE;
         m_Status = SERVICE_STOPPED;
     }
+    LeaveCriticalSection(&m_StateLock);
+
     SetEvent(m_evTerminate);
 }
 
 void CService::terminate(DWORD error)
 {
-    UnregisterNotification(m_hDevNotify);
+    CDevice *dev;
+
+    // Synchronous, and with no lock held. On return no interface callback is
+    // in flight or can start, so nothing can reach m_pDev afterwards. Legal
+    // here because terminate() only ever runs on the ServiceMain thread, and
+    // CM_Unregister_Notification is only forbidden from inside a callback.
+    if (m_hDevNotify)
+    {
+        CM_Unregister_Notification(m_hDevNotify);
+        m_hDevNotify = NULL;
+    }
+
+    EnterCriticalSection(&m_StateLock);
+    dev = m_pDev;
+    m_pDev = NULL;
+    LeaveCriticalSection(&m_StateLock);
 
     if (m_evTerminate)
     {
@@ -118,7 +143,15 @@ void CService::terminate(DWORD error)
         SendStatusToSCM(SERVICE_STOPPED, error, 0, 0, 0);
     }
 
-    delete m_pDev;
+    // Outside the lock: this joins the worker and can take seconds. The
+    // object is only destroyed once the worker has actually exited, so it is
+    // never freed while that thread is still running on it.
+    if (dev != NULL && !dev->Fini())
+    {
+        dev = NULL;
+    }
+
+    delete dev;
 }
 
 void CService::ServiceCtrlHandler(DWORD controlCode)
@@ -144,21 +177,33 @@ void CService::ServiceCtrlHandler(DWORD controlCode)
 
 DWORD CService::ServiceHandleDeviceChange(DWORD evtype)
 {
-    switch (evtype)
+    // Serialized because the interface and handle registrations deliver on
+    // different thread pool threads. Safe to hold: neither Start() nor Stop()
+    // waits for the worker, so this is only ever held for a close and a
+    // couple of SetEvent calls.
+    EnterCriticalSection(&m_StateLock);
+
+    if (m_pDev != NULL)
     {
-        case DBT_DEVICEARRIVAL:
-        case DBT_DEVICEQUERYREMOVEFAILED:
-            m_pDev->Start();
-            break;
+        switch (evtype)
+        {
+            case DBT_DEVICEARRIVAL:
+            case DBT_DEVICEQUERYREMOVEFAILED:
+                m_pDev->Start();
+                break;
 
-        case DBT_DEVICEQUERYREMOVE:
-        case DBT_DEVICEREMOVECOMPLETE:
-            m_pDev->Stop();
-            break;
+            case DBT_DEVICEQUERYREMOVE:
+            case DBT_DEVICEREMOVEPENDING:
+            case DBT_DEVICEREMOVECOMPLETE:
+                m_pDev->Stop();
+                break;
 
-        default:
-            break;
+            default:
+                break;
+        }
     }
+
+    LeaveCriticalSection(&m_StateLock);
 
     return NO_ERROR;
 }
@@ -189,14 +234,24 @@ void CService::ServiceMain(DWORD argc, LPTSTR *argv)
     }
 
     m_pDev = new CDevice();
-    if (!m_pDev || !m_pDev->Init(this) || !m_pDev->Start())
+    if (!m_pDev || !m_pDev->Init(this))
     {
         terminate(GetLastError());
         return;
     }
 
+    // Registered before the first device probe below. CM_Register_Notification
+    // does not replay interfaces that already exist, so an arrival in the gap
+    // between probing and registering would be lost permanently and the
+    // service would run without ever opening the device.
     m_hDevNotify = RegisterDeviceInterfaceNotification();
     if (m_hDevNotify == NULL)
+    {
+        terminate(GetLastError());
+        return;
+    }
+
+    if (!m_pDev->Start())
     {
         terminate(GetLastError());
         return;
@@ -293,6 +348,13 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
             event = DBT_DEVICEQUERYREMOVEFAILED;
             break;
 
+        // Surprise removal: no query-remove precedes it, so the handle has to
+        // be released here or it is never released at all.
+        case CM_NOTIFY_ACTION_DEVICEREMOVEPENDING:
+            actionName = "remove-pending";
+            event = DBT_DEVICEREMOVEPENDING;
+            break;
+
         case CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE:
             actionName = "remove-complete";
             event = DBT_DEVICEREMOVECOMPLETE;
@@ -313,18 +375,6 @@ DWORD WINAPI CService::DeviceNotificationCallback(HCMNOTIFICATION Notify,
 
     TraceBalloonRemoval("PnP callback returning: %s notification=%p", actionName, static_cast<void *>(Notify));
     return ERROR_SUCCESS;
-}
-
-VOID WINAPI UnregisterNotificationWork(PTP_CALLBACK_INSTANCE Instance, PVOID Context, PTP_WORK Work)
-{
-    HCMNOTIFICATION Handle = static_cast<HCMNOTIFICATION>(Context);
-    CONFIGRET cr;
-
-    cr = CM_Unregister_Notification(Handle);
-    TraceBalloonRemoval("Unregister notification completed: notification=%p result=0x%lx",
-                        static_cast<void *>(Handle),
-                        cr);
-    CloseThreadpoolWork(Work);
 }
 
 HCMNOTIFICATION CService::RegisterDeviceInterfaceNotification()
@@ -386,27 +436,27 @@ HCMNOTIFICATION CService::RegisterDeviceHandleNotification(HANDLE DeviceHandle, 
     return handle;
 }
 
+// Synchronous. On return, no callback for this registration is in flight or
+// can start, which is what lets a new device session begin without a previous
+// session's notification disturbing it.
+//
+// The caller must hold no lock, and must not be a notification callback
+// thread: CM_Unregister_Notification waits for in-flight callbacks, and
+// deadlocks if called from inside one.
 BOOL CService::UnregisterNotification(HCMNOTIFICATION Handle)
 {
-    BOOL ret = FALSE;
+    CONFIGRET cr;
 
-    if (Handle)
+    if (!Handle)
     {
-        PTP_WORK work;
-
-        work = CreateThreadpoolWork(UnregisterNotificationWork, Handle, NULL);
-        if (work != NULL)
-        {
-            SubmitThreadpoolWork(work);
-        }
-
-        // A registration leaked by TerminateThread is never submitted here,
-        // so a missing line for a given notification is the signal.
-        TraceBalloonRemoval("Unregister notification submitted: notification=%p work=%p",
-                            static_cast<void *>(Handle),
-                            static_cast<void *>(work));
-        ret = TRUE;
+        return FALSE;
     }
 
-    return ret;
+    TraceBalloonRemoval("Unregister notification begin: notification=%p", static_cast<void *>(Handle));
+    cr = CM_Unregister_Notification(Handle);
+    TraceBalloonRemoval("Unregister notification completed: notification=%p result=0x%lx",
+                        static_cast<void *>(Handle),
+                        cr);
+
+    return cr == CR_SUCCESS;
 }

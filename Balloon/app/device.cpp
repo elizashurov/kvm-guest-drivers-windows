@@ -1,5 +1,15 @@
 #include "stdafx.h"
 
+// Statistics polling interval, preserved from the original implementation.
+#define BALLOON_STATS_INTERVAL_MS 1000
+
+// A cancelled write is completed by the driver without waiting for the host,
+// so this only has to cover cancellation, not a statistics request.
+#define BALLOON_DRAIN_TIMEOUT_MS 10000
+
+// The worker can be inside an unbounded WMI call when the service stops.
+#define BALLOON_WORKER_JOIN_TIMEOUT_MS 20000
+
 static void CloseDeviceHandleWithTrace(HANDLE device)
 {
     TraceBalloonRemoval("CloseHandle begin: device=%p", device);
@@ -15,9 +25,16 @@ CDevice::CDevice()
     m_pMemStat = NULL;
     m_pService = NULL;
     m_hThread = NULL;
-    m_evtInitialized = NULL;
-    m_evtTerminate = NULL;
+    m_hDevice = INVALID_HANDLE_VALUE;
+    m_pOverlapped = NULL;
     m_evtWrite = NULL;
+    m_WritePending = FALSE;
+    m_IoUnresolved = FALSE;
+    m_evtDeviceAvailable = NULL;
+    m_evtSessionEnd = NULL;
+    m_evtShutdown = NULL;
+
+    InitializeSRWLock(&m_DeviceLock);
 }
 
 CDevice::~CDevice()
@@ -27,20 +44,16 @@ CDevice::~CDevice()
 
 BOOL CDevice::Init(CService *Service)
 {
+    DWORD tid;
+
     m_pMemStat = new CMemStat();
     if (!m_pMemStat || !m_pMemStat->Init())
     {
         return FALSE;
     }
 
-    m_evtInitialized = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (!m_evtInitialized)
-    {
-        return FALSE;
-    }
-
-    m_evtTerminate = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (!m_evtTerminate)
+    m_pOverlapped = new OVERLAPPED();
+    if (!m_pOverlapped)
     {
         return FALSE;
     }
@@ -51,14 +64,90 @@ BOOL CDevice::Init(CService *Service)
         return FALSE;
     }
 
+    // Auto-reset: repeated arrivals coalesce into a single probe, and a
+    // signal raised while the worker is busy is still pending when it
+    // returns to the top of its loop, so no arrival is lost.
+    m_evtDeviceAvailable = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!m_evtDeviceAvailable)
+    {
+        return FALSE;
+    }
+
+    // Manual-reset, cleared by the worker when it begins a session. A removal
+    // signalled for a previous session can therefore never end the next one,
+    // and a removal racing that reset simply ends the new session at once.
+    m_evtSessionEnd = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!m_evtSessionEnd)
+    {
+        return FALSE;
+    }
+
+    m_evtShutdown = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!m_evtShutdown)
+    {
+        return FALSE;
+    }
+
     m_pService = Service;
+
+    // Started here so the worker is already waiting before the caller
+    // registers for notifications and signals the first probe.
+    m_hThread = CreateThread(NULL, 0, DeviceThread, this, 0, &tid);
+    if (!m_hThread)
+    {
+        TraceBalloonRemoval("CreateThread failed: error=%lu", GetLastError());
+        return FALSE;
+    }
+
+    TraceBalloonRemoval("Worker thread created: worker=%p workerTid=%lu", m_hThread, tid);
 
     return TRUE;
 }
 
-VOID CDevice::Fini()
+BOOL CDevice::Fini()
 {
-    Stop();
+    Shutdown();
+
+    if (m_hThread)
+    {
+        DWORD waitrc = WaitForSingleObject(m_hThread, BALLOON_WORKER_JOIN_TIMEOUT_MS);
+
+        TraceBalloonRemoval("Worker join returned: result=0x%lx error=%lu",
+                            waitrc,
+                            waitrc == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS);
+
+        if (waitrc != WAIT_OBJECT_0)
+        {
+            // The worker is still running and may still touch the events, the
+            // overlapped state and the statistics object. Everything is
+            // deliberately retained rather than freed: terminating the thread
+            // would leak the device handle permanently, and freeing what it
+            // can still reach would be worse than leaking it. The process is
+            // about to exit, which releases all of it.
+            TraceBalloonRemoval("Worker did not exit; device resources intentionally retained");
+            return FALSE;
+        }
+
+        CloseHandle(m_hThread);
+        m_hThread = NULL;
+    }
+
+    // Past this point the worker has exited, so nothing else can reach any of
+    // the state below.
+    ReleaseDevice();
+
+    if (m_IoUnresolved)
+    {
+        // A write never completed. The kernel may still write into the
+        // overlapped structure, signal its event and read from the statistics
+        // buffer, so all three are leaked deliberately rather than freed
+        // underneath an outstanding request. The process is exiting, which
+        // releases them safely.
+        TraceBalloonRemoval("Unresolved write: overlapped state and statistics buffer intentionally leaked");
+        m_pOverlapped = NULL;
+        m_evtWrite = NULL;
+        m_pMemStat = NULL;
+    }
 
     if (m_evtWrite)
     {
@@ -66,111 +155,234 @@ VOID CDevice::Fini()
         m_evtWrite = NULL;
     }
 
-    if (m_evtInitialized)
+    delete m_pOverlapped;
+    m_pOverlapped = NULL;
+
+    if (m_evtDeviceAvailable)
     {
-        CloseHandle(m_evtInitialized);
-        m_evtInitialized = NULL;
+        CloseHandle(m_evtDeviceAvailable);
+        m_evtDeviceAvailable = NULL;
     }
 
-    if (m_evtTerminate)
+    if (m_evtSessionEnd)
     {
-        CloseHandle(m_evtTerminate);
-        m_evtTerminate = NULL;
+        CloseHandle(m_evtSessionEnd);
+        m_evtSessionEnd = NULL;
+    }
+
+    if (m_evtShutdown)
+    {
+        CloseHandle(m_evtShutdown);
+        m_evtShutdown = NULL;
     }
 
     m_pService = NULL;
 
     delete m_pMemStat;
     m_pMemStat = NULL;
+
+    return TRUE;
 }
 
-DWORD CDevice::Run()
+BOOL CDevice::Start()
+{
+    TraceBalloonRemoval("CDevice::Start: signalling device available");
+    return SetEvent(m_evtDeviceAvailable);
+}
+
+VOID CDevice::Stop()
+{
+    TraceBalloonRemoval("CDevice::Stop: releasing device");
+    ReleaseDevice();
+    SetEvent(m_evtSessionEnd);
+}
+
+VOID CDevice::Shutdown()
+{
+    TraceBalloonRemoval("CDevice::Shutdown: worker=%p", m_hThread);
+
+    // Events first, so a worker about to open a device sees the shutdown
+    // before it publishes a handle.
+    if (m_evtShutdown)
+    {
+        SetEvent(m_evtShutdown);
+    }
+
+    // Also ends the current session so the worker leaves its inner loop
+    // without waiting for the next statistics interval.
+    if (m_evtSessionEnd)
+    {
+        SetEvent(m_evtSessionEnd);
+    }
+
+    // The device is released here rather than left to the worker: the worker
+    // can be inside a multi-second statistics update, and a handle still open
+    // after the service reports itself stopped would veto a device removal
+    // exactly as a live service does.
+    ReleaseDevice();
+}
+
+VOID CDevice::ReleaseDevice()
+{
+    HANDLE device;
+
+    // The lock is held only long enough to take ownership of the handle. The
+    // close itself runs outside it, because a removal callback must not be
+    // delayed and nothing can reach the handle once it has been swapped out.
+    AcquireSRWLockExclusive(&m_DeviceLock);
+    device = m_hDevice;
+    m_hDevice = INVALID_HANDLE_VALUE;
+    ReleaseSRWLockExclusive(&m_DeviceLock);
+
+    if (device != INVALID_HANDLE_VALUE)
+    {
+        CloseDeviceHandleWithTrace(device);
+    }
+}
+
+BOOL CDevice::SessionEnding()
+{
+    HANDLE waitfor[] = {m_evtSessionEnd, m_evtShutdown};
+
+    // Both are manual-reset, so polling them does not consume the signal.
+    return WaitForMultipleObjects(ARRAYSIZE(waitfor), waitfor, FALSE, 0) != WAIT_TIMEOUT;
+}
+
+VOID CDevice::WorkerLoop()
+{
+    HANDLE waitfor[] = {m_evtShutdown, m_evtDeviceAvailable};
+
+    for (;;)
+    {
+        DWORD waitrc = WaitForMultipleObjects(ARRAYSIZE(waitfor), waitfor, FALSE, INFINITE);
+
+        if (waitrc != WAIT_OBJECT_0 + 1)
+        {
+            TraceBalloonRemoval("Worker loop leaving: result=0x%lx", waitrc);
+            break;
+        }
+
+        RunSession();
+    }
+}
+
+VOID CDevice::RunSession()
 {
     LARGE_INTEGER openedAt = {};
     LARGE_INTEGER registeredAt = {};
+    HCMNOTIFICATION notification;
+    HANDLE device;
+    DWORD registerError;
+
+    if (m_IoUnresolved)
+    {
+        TraceBalloonRemoval("Session skipped: a previous write never completed");
+        return;
+    }
 
     PWCHAR DevicePath = GetDevicePath((LPGUID)&GUID_DEVINTERFACE_BALLOON);
     if (DevicePath == NULL)
     {
         TraceBalloonRemoval("GetDevicePath returned no path");
         PrintMessage("File not found.");
-        return ERROR_FILE_NOT_FOUND;
+        return;
     }
+
+    // Cleared before the session opens anything, so a removal belonging to the
+    // previous session cannot terminate this one. A removal that arrives after
+    // this point sets the event again and the session below ends immediately.
+    ResetEvent(m_evtSessionEnd);
 
     TraceBalloonRemoval("Opening device interface: %ls", DevicePath);
 
-    HANDLE hDevice = CreateFile(DevicePath,
-                                GENERIC_WRITE,
-                                0,
-                                NULL,
-                                OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                                NULL);
+    device = CreateFile(DevicePath,
+                        GENERIC_WRITE,
+                        0,
+                        NULL,
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                        NULL);
 
     // Window B opens here and closes when registration returns. Nothing
     // between this stamp and that one may trace, or the trace itself is
     // measured as part of the window.
     QueryPerformanceCounter(&openedAt);
-    DWORD openError = (hDevice == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+    DWORD openError = (device == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
 
     free(DevicePath);
 
-    if (hDevice == INVALID_HANDLE_VALUE)
+    if (device == INVALID_HANDLE_VALUE)
     {
         TraceBalloonRemoval("CreateFile failed: error=%lu", openError);
         PrintMessage("Failed to create file.");
-        return openError;
+        return;
     }
 
-    HCMNOTIFICATION devnotify = m_pService->RegisterDeviceHandleNotification(hDevice, &registeredAt);
-    DWORD registerError = (devnotify == NULL) ? GetLastError() : ERROR_SUCCESS;
+    // Shutdown may have been signalled while the device was being opened.
+    // Checked here so the handle is not published, and not registered, for a
+    // session that is already over.
+    if (SessionEnding())
+    {
+        TraceBalloonRemoval("Session ended before registration");
+        CloseDeviceHandleWithTrace(device);
+        return;
+    }
+
+    // Published before registering, so that the first callback the
+    // registration can deliver already finds a handle it is able to close.
+    // Stop() cannot run before this point because it is only reachable from a
+    // handle notification, which does not exist yet.
+    AcquireSRWLockExclusive(&m_DeviceLock);
+    m_hDevice = device;
+    ReleaseSRWLockExclusive(&m_DeviceLock);
+
+    notification = m_pService->RegisterDeviceHandleNotification(device, &registeredAt);
+    registerError = (notification == NULL) ? GetLastError() : ERROR_SUCCESS;
 
     TraceBalloonRemoval("Window B closed: device=%p registered=%d error=%lu width_us=%llu",
-                        hDevice,
-                        devnotify != NULL,
+                        device,
+                        notification != NULL,
                         registerError,
                         ElapsedMicroseconds(openedAt, registeredAt));
 
-    if (!devnotify)
+    if (notification == NULL)
     {
         PrintMessage("Failed to register handle notification.");
-        CloseDeviceHandleWithTrace(hDevice);
-        return registerError;
+        ReleaseDevice();
+        return;
     }
 
-    SetEvent(m_evtInitialized);
+    WriteLoop();
 
-    WriteLoop(hDevice);
+    // Resolve the overlapped write before the registration goes away, while
+    // the handle may still be usable for cancellation.
+    DrainPendingWrite();
 
-    m_pService->UnregisterNotification(devnotify);
-    CloseDeviceHandleWithTrace(hDevice);
+    // Synchronous, and with no lock held. On return no callback for this
+    // registration is in flight or can start, so the next session cannot be
+    // disturbed by this one. In-flight callbacks complete promptly because
+    // neither Start() nor Stop() waits for the worker.
+    m_pService->UnregisterNotification(notification);
 
-    return NO_ERROR;
+    // Usually already closed by the removal callback; this covers the
+    // sessions that ended for any other reason.
+    ReleaseDevice();
 }
 
-VOID CDevice::WriteLoop(HANDLE hDevice)
+VOID CDevice::WriteLoop()
 {
-    HANDLE waitfor[] = {m_evtTerminate, m_evtWrite};
-    OVERLAPPED ovlp;
+    HANDLE waitfor[] = {m_evtSessionEnd, m_evtShutdown, m_evtWrite};
     DWORD timeout;
-    DWORD written;
     DWORD waitrc;
-    BOOL writerc;
 
-    ZeroMemory(&ovlp, sizeof(ovlp));
-    ovlp.hEvent = m_evtWrite;
-
-    while (1)
+    while (!SessionEnding())
     {
         // The old version of the balloon driver didn't block write requests
         // until stats were requested. So in order not to consume too much CPU
         // we keep the old 1s delay behavior and switch to infinite wait only
         // if write result is pending.
-        timeout = 1000;
+        timeout = BALLOON_STATS_INTERVAL_MS;
 
-        // Update() is the only unbounded, non-interruptible wait in the
-        // worker, so its duration decides whether Stop() can meet its 1s
-        // budget or falls through to TerminateThread.
         LARGE_INTEGER updateBegin, updateEnd;
 
         TraceBalloonRemoval("WMI update begin");
@@ -180,113 +392,122 @@ VOID CDevice::WriteLoop(HANDLE hDevice)
         TraceBalloonRemoval("WMI update returned: success=%d elapsed_us=%llu",
                             updated,
                             ElapsedMicroseconds(updateBegin, updateEnd));
-        if (updated)
+
+        if (updated && !m_WritePending)
         {
-            writerc = WriteFile(hDevice, m_pMemStat->GetBuffer(), (DWORD)m_pMemStat->GetSize(), NULL, &ovlp);
-            DWORD writeError = writerc ? ERROR_SUCCESS : GetLastError();
-            if (writeError == ERROR_IO_PENDING)
+            // Shared: concurrent removal callbacks take the lock exclusively,
+            // so the handle cannot be closed underneath this call. Issuing an
+            // overlapped write returns at once, so the callback waits only for
+            // that, never for a statistics update.
+            AcquireSRWLockShared(&m_DeviceLock);
+            if (m_hDevice != INVALID_HANDLE_VALUE)
             {
-                TraceBalloonRemoval("WriteFile pending: device=%p", hDevice);
-                timeout = INFINITE;
+                ZeroMemory(m_pOverlapped, sizeof(*m_pOverlapped));
+                m_pOverlapped->hEvent = m_evtWrite;
+
+                BOOL writerc =
+                    WriteFile(m_hDevice, m_pMemStat->GetBuffer(), (DWORD)m_pMemStat->GetSize(), NULL, m_pOverlapped);
+                DWORD writeError = writerc ? ERROR_SUCCESS : GetLastError();
+
+                if (writerc || writeError == ERROR_IO_PENDING)
+                {
+                    m_WritePending = TRUE;
+                    if (!writerc)
+                    {
+                        TraceBalloonRemoval("WriteFile pending: device=%p", m_hDevice);
+                    }
+                }
             }
+            ReleaseSRWLockShared(&m_DeviceLock);
         }
 
-        waitrc = WaitForMultipleObjects(sizeof(waitfor) / sizeof(waitfor[0]), waitfor, FALSE, timeout);
-
-        if (waitrc == WAIT_OBJECT_0)
+        // Any outstanding write, including one that completed synchronously,
+        // is waited for rather than polled: its event is already signalled in
+        // that case, and this keeps the loop from spinning once per second
+        // with a request still outstanding.
+        if (m_WritePending)
         {
-            TraceBalloonRemoval("WriteLoop stop: device=%p writePending=%d",
-                                hDevice,
-                                timeout == INFINITE && !HasOverlappedIoCompleted(&ovlp));
+            timeout = INFINITE;
+        }
+
+        waitrc = WaitForMultipleObjects(ARRAYSIZE(waitfor), waitfor, FALSE, timeout);
+
+        if (waitrc == WAIT_OBJECT_0 || waitrc == WAIT_OBJECT_0 + 1)
+        {
+            TraceBalloonRemoval("WriteLoop stop: writePending=%d result=0x%lx", m_WritePending, waitrc);
             break;
         }
-        else if (waitrc == WAIT_OBJECT_0 + 1)
+        else if (waitrc == WAIT_OBJECT_0 + 2)
         {
-            if (!GetOverlappedResult(hDevice, &ovlp, &written, FALSE) || (written != m_pMemStat->GetSize()))
+            DWORD written = 0;
+            BOOL completed;
+
+            m_WritePending = FALSE;
+
+            AcquireSRWLockShared(&m_DeviceLock);
+            completed = (m_hDevice != INVALID_HANDLE_VALUE) &&
+                        GetOverlappedResult(m_hDevice, m_pOverlapped, &written, FALSE);
+            ReleaseSRWLockShared(&m_DeviceLock);
+
+            if (!completed || (written != m_pMemStat->GetSize()))
             {
                 PrintMessage("Failed to write stats.");
             }
         }
+        else if (waitrc != WAIT_TIMEOUT)
+        {
+            TraceBalloonRemoval("WriteLoop wait failed: result=0x%lx error=%lu", waitrc, GetLastError());
+            break;
+        }
     }
 }
 
-BOOL CDevice::Start()
+VOID CDevice::DrainPendingWrite()
 {
-    DWORD tid, waitrc;
+    DWORD waitrc;
 
-    TraceBalloonRemoval("CDevice::Start: worker=%p", m_hThread);
-
-    if (!m_hThread)
+    if (!m_WritePending)
     {
-        m_hThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)DeviceThread, (LPVOID)this, 0, &tid);
-        if (!m_hThread)
-        {
-            TraceBalloonRemoval("CreateThread failed: error=%lu", GetLastError());
-            return FALSE;
-        }
-
-        TraceBalloonRemoval("Worker thread created: worker=%p workerTid=%lu", m_hThread, tid);
-
-        HANDLE waitfor[] = {m_evtInitialized, m_hThread};
-        waitrc = WaitForMultipleObjects(sizeof(waitfor) / sizeof(waitfor[0]), waitfor, FALSE, INFINITE);
-        TraceBalloonRemoval("Worker init wait returned: result=0x%lx worker=%p", waitrc, m_hThread);
-        if (waitrc != WAIT_OBJECT_0)
-        {
-            // the thread failed to initialize
-            CloseHandle(m_hThread);
-            m_hThread = NULL;
-        }
-    }
-    else
-    {
-        // No thread is created here, so a previous worker handle is retained
-        // even if that worker has already exited.
-        TraceBalloonRemoval("CDevice::Start: worker handle already present, no thread created");
+        return;
     }
 
-    // keep the original behavior of reporting success
-    // even if the thread failed to initialize
-    return TRUE;
+    // If the handle is still open the request is parked in the driver until
+    // the host asks for statistics, so it has to be cancelled explicitly. If a
+    // removal callback already closed the handle, cleanup cancelled it there.
+    AcquireSRWLockShared(&m_DeviceLock);
+    if (m_hDevice != INVALID_HANDLE_VALUE)
+    {
+        CancelIoEx(m_hDevice, m_pOverlapped);
+    }
+    ReleaseSRWLockShared(&m_DeviceLock);
+
+    // The completion event, not GetOverlappedResult: on the removal path the
+    // handle is already gone and cannot be queried.
+    waitrc = WaitForSingleObject(m_evtWrite, BALLOON_DRAIN_TIMEOUT_MS);
+    TraceBalloonRemoval("Drain pending write returned: result=0x%lx", waitrc);
+
+    if (waitrc == WAIT_OBJECT_0)
+    {
+        m_WritePending = FALSE;
+        return;
+    }
+
+    // The kernel may still write into the overlapped structure. It belongs to
+    // CDevice and outlives the worker, so this is not a memory error, but the
+    // structure can no longer be reused and no further session may run.
+    m_IoUnresolved = TRUE;
+    TraceBalloonRemoval("Pending write unresolved; no further device sessions");
 }
 
-VOID CDevice::Stop()
-{
-    TraceBalloonRemoval("CDevice::Stop: worker=%p workerTid=%lu",
-                        m_hThread,
-                        m_hThread ? GetThreadId(m_hThread) : 0);
-    if (m_hThread)
-    {
-        SetEvent(m_evtTerminate);
-        DWORD waitResult = WaitForSingleObject(m_hThread, 1000);
-        TraceBalloonRemoval("Worker stop wait returned: result=0x%lx error=%lu",
-                            waitResult,
-                            waitResult == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS);
-        if (waitResult == WAIT_TIMEOUT)
-        {
-            TraceBalloonRemoval("TerminateThread begin: worker=%p", m_hThread);
-            BOOL terminated = TerminateThread(m_hThread, 0);
-            TraceBalloonRemoval("TerminateThread returned: success=%d error=%lu",
-                                terminated,
-                                terminated ? ERROR_SUCCESS : GetLastError());
-        }
-        CloseHandle(m_hThread);
-        m_hThread = NULL;
-        TraceBalloonRemoval("CDevice::Stop: worker handle closed and cleared");
-    }
-}
-
-DWORD WINAPI CDevice::DeviceThread(LPDWORD lParam)
+DWORD WINAPI CDevice::DeviceThread(LPVOID lParam)
 {
     CDevice *pDev = reinterpret_cast<CDevice *>(lParam);
-    DWORD result;
 
-    // A worker killed by TerminateThread produces an entry line with no
-    // matching exit line, which is the signature being looked for.
     TraceBalloonRemoval("Worker thread entry");
-    result = pDev->Run();
-    TraceBalloonRemoval("Worker thread exit: result=%lu", result);
+    pDev->WorkerLoop();
+    TraceBalloonRemoval("Worker thread exit");
 
-    return result;
+    return NO_ERROR;
 }
 
 PTCHAR CDevice::GetDevicePath(IN LPGUID InterfaceGuid)

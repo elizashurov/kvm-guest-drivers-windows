@@ -40,6 +40,12 @@ class CService
     DWORD ServiceHandleDeviceChange(DWORD evtype);
     DWORD ServiceHandlePowerEvent(DWORD evtype, DWORD flags);
 
+    // Serializes the Start()/Stop() dispatch, which can be delivered
+    // concurrently on different thread pool threads by the interface and the
+    // handle registration. Never held across CM_Unregister_Notification, and
+    // the operations under it never wait for the worker.
+    CRITICAL_SECTION m_StateLock;
+
     HCMNOTIFICATION m_hDevNotify;
     HANDLE m_evTerminate;
     BOOL m_bRunningService;
